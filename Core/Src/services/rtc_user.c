@@ -243,7 +243,7 @@ uint8_t handle_cmd_set_rtc_kst(const uint8_t *data, uint16_t len)
             (unsigned)second
         );
         if (parsed_dbg_len > 0) {
-            HAL_UART_Transmit(&huart6, (uint8_t*)parsed_dbg, (uint16_t)parsed_dbg_len, 100);
+            debug6(parsed_dbg);
         }
     }
 
@@ -342,7 +342,7 @@ uint8_t handle_cmd_set_rtc_kst(const uint8_t *data, uint16_t len)
             (unsigned)curDate.WeekDay
         );
         if (applied_dbg_len > 0) {
-            HAL_UART_Transmit(&huart6, (uint8_t*)applied_dbg, (uint16_t)applied_dbg_len, 100);
+            debug6(applied_dbg);
         }
     } else {
         debug6("[RTC_SYNC] readback failed\r\n");

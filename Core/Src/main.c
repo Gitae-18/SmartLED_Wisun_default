@@ -91,9 +91,41 @@ typedef enum {
     SENSOR_PIPELINE_PROCESSING
 } sensor_pipeline_state_t;
 
+typedef enum {
+    ADC_DMA_OWNER_NONE = 0,
+    ADC_DMA_OWNER_ULTRASONIC,
+    ADC_DMA_OWNER_DC_VOLTAGE
+} adc_dma_owner_t;
+
+typedef enum {
+    DC_MONITOR_IDLE = 0,
+    DC_MONITOR_CAPTURING
+} dc_monitor_state_t;
+
 #define SENSOR_CAPTURE_SNAPSHOT     (1u << 0)
 #define SENSOR_CAPTURE_AI           (1u << 1)
 #define SENSOR_CAPTURE_MEASURE_ONLY (1u << 2)
+
+/*
+ * Physical sensor acquisition cadence.  SNAP transmission and AI inference
+ * keep their own (second based) schedules; their requests are consumed by the
+ * next acquisition tick instead of starting an extra ADC/FFT frame.
+ */
+#define SENSOR_INTERVAL_DEFAULT_MS  100u
+#define DC_MONITOR_INTERVAL_MS      1000u
+#define DC_VOLTAGE_SAMPLE_RATE_HZ   5000u
+#define ULTRA_SAMPLE_RATE_HZ        400000u
+#define DC_CURRENT_AVG_SAMPLES      32u
+#define DC_TEMP_AVG_SAMPLES         8u
+
+typedef struct {
+    dc_voltage_features_t voltage;
+    float current_a;
+    float power_w;
+    float temp_c;
+    uint32_t tick_ms;
+    uint8_t valid;
+} dc_measurement_t;
 
 typedef struct {
     uint8_t      pending;      
@@ -284,7 +316,7 @@ typedef struct {
 #endif
 
 #ifndef APP_FW_VERSION
-#define APP_FW_VERSION "1.0.5"
+#define APP_FW_VERSION "1.0.6"
 #endif
 
 #ifndef AI_MODEL_VERSION_STRING
@@ -303,7 +335,9 @@ typedef struct {
 #define WISUN_IDLE_RESET_TIMEOUT_MS 70000u
 #endif
 
+#if !CSV_LOGGER_MODE
 #define DEBUG_AT_TO_PC
+#endif
 #define RX_BUFFER_SIZE 100
 #define PACKET_MAX_SIZE 256
 
@@ -544,6 +578,18 @@ static volatile uint8_t g_sensor_capture_pending = 0u;
 static uint8_t g_sensor_capture_active = 0u;
 static sensor_pipeline_state_t g_sensor_pipeline_state = SENSOR_PIPELINE_IDLE;
 static uint16_t g_sensor_snapshot_req_msg_id = 0u;
+static uint32_t sensor_interval_ms = SENSOR_INTERVAL_DEFAULT_MS;
+static uint32_t g_sensor_last_request_tick = 0u;
+static volatile adc_dma_owner_t g_adc_dma_owner = ADC_DMA_OWNER_NONE;
+static dc_monitor_state_t g_dc_monitor_state = DC_MONITOR_IDLE;
+static volatile uint8_t g_dc_voltage_frame_ready = 0u;
+static uint8_t g_dc_measurement_due = 0u;
+static uint32_t g_dc_last_request_tick = 0u;
+static uint16_t g_dc_voltage_raw[DC_VOLTAGE_BURST_SAMPLES];
+static dc_measurement_t g_dc_latest = {0};
+static float g_latest_ultra_freq_hz = 0.0f;
+static float g_latest_ultra_amp_adc_pk = 0.0f;
+static uint8_t g_latest_ultra_valid = 0u;
 static uint32_t g_ai_last_request_tick = 0u;
 static uint32_t g_ai_last_rtc_slot = UINT32_MAX;
 static uint8_t g_ai_result_valid = 0u;
@@ -688,7 +734,11 @@ void Send_Monitoring_Snapshot_JSON(uint16_t req_msg_id);
 void snapshot_suppress_next_tx(void);
 void sensor_capture_request_snapshot(uint16_t req_msg_id);
 static void sensor_capture_request(uint8_t requests, uint16_t req_msg_id);
+static void sensor_schedule_poll(uint32_t now);
 static void sensor_pipeline_poll(uint32_t now);
+static void dc_monitor_poll(uint32_t now);
+static uint8_t dc_monitor_start_burst(void);
+static void adc_restore_ultrasonic_config(void);
 static void ai_schedule_reconfigure(void);
 static void ai_schedule_poll(uint32_t now);
 static void schedule_resp_with_slot(resp_kind_t kind, uint16_t tmid, uint16_t msg_id, const uint8_t *raw, uint16_t raw_len);
@@ -723,7 +773,7 @@ static uint16_t wisun_expected_packet_len(const uint8_t *buf, uint16_t have_len)
 
 int __io_putchar(int ch)
 {
-#if FOCUS_TIMING_LOG
+#if FOCUS_TIMING_LOG || CSV_LOGGER_MODE
     (void)ch;
 #else
     HAL_UART_Transmit(&huart6, (uint8_t *)&ch, 1, HAL_MAX_DELAY);
@@ -1981,12 +2031,20 @@ static int norm_min(int t)
 void HAL_ADC_ConvHalfCpltCallback(ADC_HandleTypeDef *hadc)
 {
     if (hadc->Instance != ADC1) return;
+    if (g_adc_dma_owner != ADC_DMA_OWNER_ULTRASONIC) return;
     g_dma_half++;
 }
 
 void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef* hadc)
 {
     if (hadc->Instance != ADC1) return;
+
+    if (g_adc_dma_owner == ADC_DMA_OWNER_DC_VOLTAGE) {
+        g_dc_voltage_frame_ready = 1u;
+        return;
+    }
+
+    if (g_adc_dma_owner != ADC_DMA_OWNER_ULTRASONIC) return;
 
     g_dma_done++;
     g_frame_c1 = DWT->CYCCNT;
@@ -2835,19 +2893,244 @@ static void ai_schedule_poll(uint32_t now)
               (unsigned long)now);
 }
 
+static uint8_t adc_regular_config(uint32_t channel)
+{
+    ADC_ChannelConfTypeDef config = {0};
+
+    config.Channel = channel;
+    config.Rank = ADC_REGULAR_RANK_1;
+    config.SamplingTime = (channel == ADC_CHANNEL_5)
+        ? ADC_SAMPLETIME_24CYCLES_5
+        : ADC_SAMPLETIME_6CYCLES_5;
+    config.SingleDiff = ADC_SINGLE_ENDED;
+    config.OffsetNumber = ADC_OFFSET_NONE;
+    config.Offset = 0;
+    return (HAL_ADC_ConfigChannel(&hadc1, &config) == HAL_OK) ? 1u : 0u;
+}
+
+static uint8_t tim6_set_sample_rate(uint32_t sample_rate_hz)
+{
+    RCC_ClkInitTypeDef clk = {0};
+    uint32_t flash_latency = 0u;
+    uint32_t timer_hz;
+    uint32_t ticks;
+
+    if (sample_rate_hz == 0u) return 0u;
+
+    HAL_RCC_GetClockConfig(&clk, &flash_latency);
+    timer_hz = HAL_RCC_GetPCLK1Freq();
+    if (clk.APB1CLKDivider != RCC_HCLK_DIV1) {
+        timer_hz *= 2u;
+    }
+
+    ticks = timer_hz / sample_rate_hz;
+    if (ticks == 0u || ticks > 65536u) return 0u;
+
+    htim6.Init.Prescaler = 0u;
+    htim6.Init.Period = ticks - 1u;
+    __HAL_TIM_SET_PRESCALER(&htim6, 0u);
+    __HAL_TIM_SET_AUTORELOAD(&htim6, ticks - 1u);
+    __HAL_TIM_SET_COUNTER(&htim6, 0u);
+    return 1u;
+}
+
+static void adc_restore_ultrasonic_config(void)
+{
+    (void)HAL_TIM_Base_Stop(&htim6);
+    (void)HAL_ADC_Stop_DMA(&hadc1);
+    (void)HAL_ADC_Stop(&hadc1);
+    g_adc_dma_owner = ADC_DMA_OWNER_NONE;
+    (void)adc_regular_config(ADC_CHANNEL_18);
+    (void)tim6_set_sample_rate(ULTRA_SAMPLE_RATE_HZ);
+    ultra_sampling_paused = true;
+}
+
+static uint8_t dc_monitor_start_burst(void)
+{
+    HAL_StatusTypeDef adc_status;
+
+    (void)HAL_ADCEx_InjectedStop(&hadc1);
+    (void)HAL_ADCEx_InjectedStop_IT(&hadc1);
+    (void)HAL_ADC_Stop_IT(&hadc1);
+    (void)HAL_ADC_Stop_DMA(&hadc1);
+    (void)HAL_ADC_Stop(&hadc1);
+    (void)HAL_TIM_Base_Stop(&htim6);
+
+    if (!adc_regular_config(ADC_CHANNEL_5) ||
+        !tim6_set_sample_rate(DC_VOLTAGE_SAMPLE_RATE_HZ)) {
+        adc_restore_ultrasonic_config();
+        return 0u;
+    }
+
+    g_dc_voltage_frame_ready = 0u;
+    g_adc_dma_owner = ADC_DMA_OWNER_DC_VOLTAGE;
+    adc_status = HAL_ADC_Start_DMA(
+        &hadc1,
+        (uint32_t *)g_dc_voltage_raw,
+        DC_VOLTAGE_BURST_SAMPLES
+    );
+    if (adc_status != HAL_OK) {
+        adc_restore_ultrasonic_config();
+        return 0u;
+    }
+
+    __HAL_TIM_SET_COUNTER(&htim6, 0u);
+    if (HAL_TIM_Base_Start(&htim6) != HAL_OK) {
+        adc_restore_ultrasonic_config();
+        return 0u;
+    }
+
+    g_dc_monitor_state = DC_MONITOR_CAPTURING;
+    return 1u;
+}
+
+static void dc_monitor_finish_burst(void)
+{
+    dc_measurement_t next = {0};
+    double current_sum = 0.0;
+    double temp_sum = 0.0;
+    uint32_t current_count = 0u;
+    uint32_t temp_count = 0u;
+
+    adc_restore_ultrasonic_config();
+    g_dc_monitor_state = DC_MONITOR_IDLE;
+    g_dc_voltage_frame_ready = 0u;
+
+    if (!dc_voltage_features_from_raw(
+            g_dc_voltage_raw,
+            DC_VOLTAGE_BURST_SAMPLES,
+            &next.voltage)) {
+        return;
+    }
+
+    for (uint32_t i = 0u; i < DC_CURRENT_AVG_SAMPLES; ++i) {
+        VIRead vi;
+        if (AD_DC_Injected_Once(&vi) == HAL_OK) {
+            current_sum += (double)adc_raw_to_dc_current(vi.curr_raw);
+            current_count++;
+        }
+    }
+
+    for (uint32_t i = 0u; i < DC_TEMP_AVG_SAMPLES; ++i) {
+        if (HAL_ADC_Start(&hadc2) == HAL_OK) {
+            if (HAL_ADC_PollForConversion(&hadc2, 10u) == HAL_OK) {
+                uint16_t raw = HAL_ADC_GetValue(&hadc2);
+                float temp_v = (float)raw * 3.3f / 4095.0f;
+                float temp_c;
+                if (ntc_voltage_to_temp_c_checked(temp_v, &temp_c)) {
+                    temp_sum += (double)temp_c;
+                    temp_count++;
+                }
+            }
+            (void)HAL_ADC_Stop(&hadc2);
+        }
+    }
+
+    if (current_count != DC_CURRENT_AVG_SAMPLES ||
+        temp_count != DC_TEMP_AVG_SAMPLES) {
+        return;
+    }
+
+    next.current_a = (float)(current_sum / (double)current_count);
+    next.temp_c = (float)(temp_sum / (double)temp_count);
+    next.power_w = next.voltage.v_avg * next.current_a;
+    next.tick_ms = HAL_GetTick();
+    next.valid = 1u;
+    g_dc_latest = next;
+
+    {
+        char csv[256];
+        float freq_khz = g_latest_ultra_valid
+            ? g_latest_ultra_freq_hz * 0.001f : 0.0f;
+        float amplitude = g_latest_ultra_valid
+            ? g_latest_ultra_amp_adc_pk : 0.0f;
+        int length = snprintf(
+            csv,
+            sizeof(csv),
+            "%lu,%.3f,%.3f,%.3f,%.1f,%.1f,%.3f,%.2f,%.1f,%.1f,%.1f\r\n",
+            (unsigned long)next.tick_ms,
+            next.voltage.v_avg,
+            next.voltage.v_max,
+            next.voltage.v_min,
+            next.voltage.v_ripple_mv,
+            next.voltage.v_rms_mv,
+            next.current_a,
+            next.power_w,
+            next.temp_c,
+            freq_khz,
+            amplitude
+        );
+        if (length > 0 && length < (int)sizeof(csv)) {
+            (void)HAL_UART_Transmit(
+                &huart6,
+                (uint8_t *)csv,
+                (uint16_t)length,
+                100u
+            );
+        }
+    }
+}
+
+static void dc_monitor_poll(uint32_t now)
+{
+    uint32_t elapsed = (uint32_t)(now - g_dc_last_request_tick);
+
+    if (g_dc_monitor_state == DC_MONITOR_CAPTURING) {
+        if (g_dc_voltage_frame_ready) {
+            dc_monitor_finish_burst();
+        }
+        return;
+    }
+
+    if (elapsed >= DC_MONITOR_INTERVAL_MS) {
+        g_dc_last_request_tick +=
+            (elapsed / DC_MONITOR_INTERVAL_MS) * DC_MONITOR_INTERVAL_MS;
+        g_dc_measurement_due = 1u;
+    }
+
+    if (g_dc_measurement_due &&
+        g_sensor_pipeline_state == SENSOR_PIPELINE_IDLE &&
+        ultra_sampling_paused) {
+        if (dc_monitor_start_burst()) {
+            g_dc_measurement_due = 0u;
+        }
+    }
+}
+
+static void sensor_schedule_poll(uint32_t now)
+{
+    uint32_t elapsed = (uint32_t)(now - g_sensor_last_request_tick);
+
+    if (elapsed < sensor_interval_ms) {
+        return;
+    }
+
+    /* Keep a stable cadence without issuing catch-up captures after a stall. */
+    g_sensor_last_request_tick +=
+        (elapsed / sensor_interval_ms) * sensor_interval_ms;
+    sensor_capture_request(SENSOR_CAPTURE_MEASURE_ONLY, 0u);
+}
+
 static void sensor_pipeline_poll(uint32_t now)
 {
     (void)now;
+
+    if (g_dc_monitor_state != DC_MONITOR_IDLE) {
+        return;
+    }
 
     if (g_sensor_pipeline_state == SENSOR_PIPELINE_IDLE) {
         uint8_t requests;
 
         __disable_irq();
         requests = g_sensor_capture_pending;
-        g_sensor_capture_pending = 0u;
+        if ((requests & SENSOR_CAPTURE_MEASURE_ONLY) != 0u) {
+            g_sensor_capture_pending = 0u;
+        }
         __enable_irq();
 
-        if (requests == 0u) {
+        /* SNAP/AI requests wait for the next 100 ms acquisition tick. */
+        if ((requests & SENSOR_CAPTURE_MEASURE_ONLY) == 0u) {
             return;
         }
 
@@ -2947,37 +3230,46 @@ void Send_Monitoring_Snapshot_JSON(uint16_t req_msg_id)
 
     HAL_ADC_Stop_DMA(&hadc1);
     HAL_TIM_Base_Stop(&htim6);
+    g_adc_dma_owner = ADC_DMA_OWNER_NONE;
     ultra_sampling_paused = 1;
 
     /* ===== UID ===== */
     uint8_t uid12[12];
     mid_pack_uid12(uid12);
 
-    /* ===== 전압/전류 측정 ===== */
-    VIRead vi;
+    /* ===== 최신 1초 DC 측정값 사용 (부팅 직후에는 단발 측정으로 대체) ===== */
     float vin_v = 0.0f;
     float i_adc_v = 0.0f;
     uint8_t vi_valid = 0u;
-
-    if (AD_DC_Injected_Once(&vi) == HAL_OK) {
-        vin_v = adc_raw_to_dc_vin(vi.volt_raw);
-        i_adc_v = adc_raw_to_dc_current(vi.curr_raw);
-        vi_valid = isfinite(vin_v) && isfinite(i_adc_v);
-    }
-
-    /* ===== 온도 측정 ===== */
     uint16_t temp_raw = 0u;
     float temp_v = 0.0f;
     float temp_c = NTC_INVALID_TEMP_C;
     uint8_t temp_ok = 0u;
 
-    if (HAL_ADC_Start(&hadc2) == HAL_OK) {
-        if (HAL_ADC_PollForConversion(&hadc2, 10) == HAL_OK) {
-            temp_raw = HAL_ADC_GetValue(&hadc2);
-            temp_v = (float)temp_raw * 3.3f / 4095.0f;
-            temp_ok = ntc_voltage_to_temp_c_checked(temp_v, &temp_c);
+    if (g_dc_latest.valid &&
+        (uint32_t)(HAL_GetTick() - g_dc_latest.tick_ms) <=
+            (DC_MONITOR_INTERVAL_MS * 2u)) {
+        vin_v = g_dc_latest.voltage.v_avg;
+        i_adc_v = g_dc_latest.current_a;
+        temp_c = g_dc_latest.temp_c;
+        vi_valid = 1u;
+        temp_ok = 1u;
+    } else {
+        VIRead vi;
+        if (AD_DC_Injected_Once(&vi) == HAL_OK) {
+            vin_v = adc_raw_to_dc_vin(vi.volt_raw);
+            i_adc_v = adc_raw_to_dc_current(vi.curr_raw);
+            vi_valid = isfinite(vin_v) && isfinite(i_adc_v);
         }
-        HAL_ADC_Stop(&hadc2);
+
+        if (HAL_ADC_Start(&hadc2) == HAL_OK) {
+            if (HAL_ADC_PollForConversion(&hadc2, 10) == HAL_OK) {
+                temp_raw = HAL_ADC_GetValue(&hadc2);
+                temp_v = (float)temp_raw * 3.3f / 4095.0f;
+                temp_ok = ntc_voltage_to_temp_c_checked(temp_v, &temp_c);
+            }
+            HAL_ADC_Stop(&hadc2);
+        }
     }
 
     uart6_log(
@@ -3182,6 +3474,16 @@ void Send_Monitoring_Snapshot_JSON(uint16_t req_msg_id)
 
     bool light_on = light_is_on_logical() ? true : false;
 
+    if (fft_cnt > 0u) {
+        const float adc_vpk =
+            (2.0f / ((float)FFT_SIZE * 0.5f)) * fft_amp[0];
+        g_latest_ultra_freq_hz = fft_freq[0];
+        g_latest_ultra_amp_adc_pk = adc_vpk * (4095.0f / 3.3f);
+        g_latest_ultra_valid = 1u;
+    } else {
+        g_latest_ultra_valid = 0u;
+    }
+
     snapshot_push(
         light_on,
         vin_v,
@@ -3268,7 +3570,7 @@ void Send_Monitoring_Snapshot_JSON(uint16_t req_msg_id)
 
     if (suppress_tx) {
         uart6_log(
-            "[SNAP_TX_SUPPRESS] reason=light_event_measure "
+            "[SNAP_TX_SUPPRESS] reason=measure_only "
             "snap_count=%lu light_on=%u fft_count=%u mid=%u\r\n",
             (unsigned long)g_monitor_count,
             (unsigned)(light_on ? 1u : 0u),
@@ -3990,7 +4292,7 @@ int main(void)
 
     if (arm_rfft_fast_init_f32(&fftInstance, FFT_SIZE) != ARM_MATH_SUCCESS) {
         char msg[] = "FFT initializing failed\r\n";
-        HAL_UART_Transmit(&huart6, (uint8_t*)msg, sizeof(msg) - 1, HAL_MAX_DELAY);
+        debug6(msg);
     }
     HAL_TIM_Base_Start(&htim2); 
     init_uid_string();
@@ -4065,6 +4367,10 @@ int main(void)
     apply_mid_chan_from_cfg();
     snapshot_reconfigure_timer_from_cfg();
     ai_schedule_reconfigure();
+    g_sensor_last_request_tick = HAL_GetTick();
+    g_dc_last_request_tick = g_sensor_last_request_tick;
+    uart6_log("[SENSOR_CFG] interval_ms=%lu clock=HAL_GetTick\r\n",
+              (unsigned long)sensor_interval_ms);
     light_event_init();
     g_light_on = light_is_on_logical();
     printf("[MIDCH_BOOT] mid=0x%04X ch=%u,%u assigned=%u (src=%s)\r\n",
@@ -4184,6 +4490,8 @@ int main(void)
 	                       ultra_sampling_paused ? 1u : 0u,
 	                       g_last_light_control_tick);
 	         ai_schedule_poll(now);
+	         dc_monitor_poll(now);
+	         sensor_schedule_poll(now);
 	         sensor_pipeline_poll(now);
              AI_Runtime_Poll(HAL_GetTick());
 
@@ -4256,7 +4564,7 @@ int main(void)
 	                 (unsigned)light_is_on_logical()
 	             );
 	             if (rtc_dbg_len > 0) {
-	                 HAL_UART_Transmit(&huart6, (uint8_t*)rtc_dbg, (uint16_t)rtc_dbg_len, 50);
+	                 debug6(rtc_dbg);
 	             }
 	         }
 
@@ -5470,10 +5778,12 @@ void Ultra_StartDmaFrame(void)
     (void)HAL_ADC_Stop(&hadc1);
     (void)HAL_TIM_Base_Stop(&htim6);
 
+    g_adc_dma_owner = ADC_DMA_OWNER_ULTRASONIC;
     HAL_StatusTypeDef adc_ret = HAL_ADC_Start_DMA(&hadc1, (uint32_t*)raw_buffer, FFT_SIZE);
 
     if (adc_ret != HAL_OK)
     {
+        g_adc_dma_owner = ADC_DMA_OWNER_NONE;
         ultra_sampling_paused = true;
 
         uart6_log("[ULTRA_DMA_START_FAIL] adc_ret=%d ready=%u paused=%u tick=%lu\r\n",
@@ -5502,6 +5812,7 @@ void Ultra_StartDmaFrame(void)
 
     if (tim_ret != HAL_OK)
     {
+        g_adc_dma_owner = ADC_DMA_OWNER_NONE;
         ultra_sampling_paused = true;
     }
 }

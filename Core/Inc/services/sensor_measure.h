@@ -57,6 +57,16 @@ extern "C" {
 #define NTC_VALID_VOLT_MAX_V    (3.211625f)
 #define NTC_INVALID_TEMP_C   (-999.0f)
 
+#define DC_VOLTAGE_BURST_SAMPLES 500u
+
+typedef struct {
+    float v_avg;
+    float v_max;
+    float v_min;
+    float v_ripple_mv;
+    float v_rms_mv;
+} dc_voltage_features_t;
+
 
 
 static inline float adc_to_vsense(uint16_t raw)
@@ -84,6 +94,10 @@ static inline float adc_raw_to_dc_current(uint16_t raw)
 {
     return vsense_to_current(adc_to_vsense(raw), ACS712_ZERO_V);
 }
+
+uint8_t dc_voltage_features_from_raw(const uint16_t *raw,
+                                     uint32_t count,
+                                     dc_voltage_features_t *out);
 
 float ntc_voltage_to_temp_c(float temp_v);
 uint8_t ntc_voltage_to_temp_c_checked(float temp_v, float *out_temp_c);

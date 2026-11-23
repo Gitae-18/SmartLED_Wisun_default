@@ -9,7 +9,7 @@ extern UART_HandleTypeDef huart6;
 
 void uart6_log(const char *fmt, ...)
 {
-#if FOCUS_TIMING_LOG
+#if FOCUS_TIMING_LOG || CSV_LOGGER_MODE
     (void)fmt;
     return;
 #else
@@ -37,6 +37,10 @@ uint8_t focus_timing_log_enabled(void)
 
 void timing_log(const char *fmt, ...)
 {
+#if CSV_LOGGER_MODE
+    (void)fmt;
+    return;
+#else
     char buf[160];
     va_list ap;
     int n;
@@ -49,11 +53,12 @@ void timing_log(const char *fmt, ...)
     if (n > (int)sizeof(buf)) n = (int)sizeof(buf);
 
     HAL_UART_Transmit(&huart6, (uint8_t*)buf, (uint16_t)n, 50);
+#endif
 }
 
 void dbg_dump_uart6_with_tag(const char *tag, const uint8_t *p, uint16_t n)
 {
-#if FOCUS_TIMING_LOG
+#if FOCUS_TIMING_LOG || CSV_LOGGER_MODE
     (void)tag;
     (void)p;
     (void)n;
@@ -79,7 +84,7 @@ void dbg_dump_uart6_with_tag(const char *tag, const uint8_t *p, uint16_t n)
 
 void debug6(const char *s)
 {
-#if FOCUS_TIMING_LOG
+#if FOCUS_TIMING_LOG || CSV_LOGGER_MODE
     (void)s;
     return;
 #else
@@ -88,7 +93,7 @@ void debug6(const char *s)
 }
 
 void PrintReceivedPacket(const char* prefix, const uint8_t* data, uint16_t length) {
-#if FOCUS_TIMING_LOG
+#if FOCUS_TIMING_LOG || CSV_LOGGER_MODE
     (void)prefix;
     (void)data;
     (void)length;

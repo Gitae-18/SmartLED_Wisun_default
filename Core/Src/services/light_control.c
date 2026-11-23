@@ -329,7 +329,7 @@ void scheduler_poll(void)
                                  (unsigned long)g_manual_override_until,
                                  (unsigned)light_is_on_logical());
                 if (n > 0) {
-                    HAL_UART_Transmit(&huart6, (uint8_t*)msg, (uint16_t)n, 50);
+                    debug6(msg);
                 }
                 last_sched_log_tick = now_tick;
                 last_log_manual_active = g_manual_override_active;
@@ -458,7 +458,7 @@ void scheduler_poll(void)
                              (unsigned)want_on,
                              (unsigned)current_light);
             if (n > 0) {
-                HAL_UART_Transmit(&huart6, (uint8_t*)msg, (uint16_t)n, 50);
+                debug6(msg);
             }
             last_sched_log_tick = now_tick;
             last_log_want_on = want_on;

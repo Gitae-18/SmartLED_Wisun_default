@@ -16,3 +16,5 @@ architecture such as MVVM.
 Includes use paths relative to `Core/Inc` (for example,
 `#include "protocol/wisun/wisun_frame.h"`). This keeps dependencies explicit
 while requiring only the existing `Core/Inc` compiler include path.
+
+Firmware release notes are maintained in [CHANGELOG.md](CHANGELOG.md).

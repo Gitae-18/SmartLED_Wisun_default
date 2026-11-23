@@ -7,7 +7,11 @@
 #define FOCUS_TIMING_LOG 0
 #endif
 
-#if FOCUS_TIMING_LOG
+#ifndef CSV_LOGGER_MODE
+#define CSV_LOGGER_MODE 1
+#endif
+
+#if FOCUS_TIMING_LOG || CSV_LOGGER_MODE
 #undef DEBUG_AT_TO_PC
 #endif
 

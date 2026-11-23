@@ -2,6 +2,7 @@
 #include "utils/cbor_format.h"
 #include <string.h>
 #include <stdio.h>
+#include "utils/debug_log.h"
 #include "stm32h5xx_hal.h"   // MCU 맞게 수정
 
 extern UART_HandleTypeDef huart1;
@@ -301,7 +302,7 @@ bool cbor_encode_packet(uint8_t *out, size_t cap, const cbor_packet_t *p, size_t
         int n = snprintf(dbg, sizeof(dbg),
                          "[CBOR-ENC] out[0]=%02X len=%u\r\n",
                          out[0], (unsigned)*olen);
-        HAL_UART_Transmit(&huart6, (uint8_t*)dbg, (uint16_t)n, HAL_MAX_DELAY);
+        if (n > 0) debug6(dbg);
     }
     return true;
 }

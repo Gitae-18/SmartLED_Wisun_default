@@ -1,13 +1,54 @@
 #include "services/sensor_measure.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "main.h"
 #include "stm32h5xx_hal.h"
+#include "utils/debug_log.h"
 
 extern ADC_HandleTypeDef hadc1;
 extern UART_HandleTypeDef huart6;
+
+uint8_t dc_voltage_features_from_raw(const uint16_t *raw,
+                                     uint32_t count,
+                                     dc_voltage_features_t *out)
+{
+    double sum = 0.0;
+    double centered_sum_sq = 0.0;
+    float v_min;
+    float v_max;
+
+    if (raw == NULL || out == NULL || count == 0u) {
+        return 0u;
+    }
+
+    v_min = adc_raw_to_dc_vin(raw[0]);
+    v_max = v_min;
+
+    for (uint32_t i = 0u; i < count; ++i) {
+        float v = adc_raw_to_dc_vin(raw[i]);
+        sum += (double)v;
+        if (v < v_min) v_min = v;
+        if (v > v_max) v_max = v;
+    }
+
+    out->v_avg = (float)(sum / (double)count);
+    out->v_min = v_min;
+    out->v_max = v_max;
+    out->v_ripple_mv = (v_max - v_min) * 1000.0f;
+
+    for (uint32_t i = 0u; i < count; ++i) {
+        double centered =
+            (double)adc_raw_to_dc_vin(raw[i]) - (double)out->v_avg;
+        centered_sum_sq += centered * centered;
+    }
+
+    out->v_rms_mv =
+        (float)(sqrt(centered_sum_sq / (double)count) * 1000.0);
+    return 1u;
+}
 
 static const float ntc_temp_table[NTC_LUT_SIZE] = {
     -40.000000f, -35.000000f, -30.000000f, -25.000000f, -20.000000f, -15.000000f, -10.000000f, -5.000000f,
@@ -143,5 +184,5 @@ void Print_Voltage_Current(void)
              "ADC_RAW_CURR: %lu | Voltage: %.2fV | Current: %.2fA\r\n",
              adc_val_current, voltage, current);
 
-    HAL_UART_Transmit(&huart6, (uint8_t*)log, strlen(log), HAL_MAX_DELAY);
+    debug6(log);
 }
