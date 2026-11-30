@@ -1,5 +1,14 @@
 # Firmware changelog
 
+## 1.0.7 - 2026-11-30
+
+### Changed
+
+- Increased ADC1 injected current and voltage oversampling from 2x to 16x,
+  with a 4-bit right shift to keep the existing ADC result scale.
+- Added a labeled UART6 line showing the average of 32 current samples for
+  each completed DC monitoring cycle, alongside the existing CSV record.
+
 ## 1.0.6 - 2026-11-20
 
 ### Changed

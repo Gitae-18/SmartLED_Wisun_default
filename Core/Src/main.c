@@ -316,7 +316,7 @@ typedef struct {
 #endif
 
 #ifndef APP_FW_VERSION
-#define APP_FW_VERSION "1.0.6"
+#define APP_FW_VERSION "1.0.7"
 #endif
 
 #ifndef AI_MODEL_VERSION_STRING
@@ -3039,6 +3039,25 @@ static void dc_monitor_finish_burst(void)
     g_dc_latest = next;
 
     {
+        char current_log[96];
+        int length = snprintf(
+            current_log,
+            sizeof(current_log),
+            "[DC_CURRENT] average=%.3f A, samples=%lu\r\n",
+            next.current_a,
+            (unsigned long)current_count
+        );
+        if (length > 0 && length < (int)sizeof(current_log)) {
+            (void)HAL_UART_Transmit(
+                &huart6,
+                (uint8_t *)current_log,
+                (uint16_t)length,
+                100u
+            );
+        }
+    }
+
+    {
         char csv[256];
         float freq_khz = g_latest_ultra_valid
             ? g_latest_ultra_freq_hz * 0.001f : 0.0f;
@@ -4778,8 +4797,8 @@ static void MX_ADC1_Init(void)
   sConfigInjected.ExternalTrigInjecConv = ADC_INJECTED_SOFTWARE_START;
   sConfigInjected.ExternalTrigInjecConvEdge = ADC_EXTERNALTRIGINJECCONV_EDGE_NONE;
   sConfigInjected.InjecOversamplingMode = ENABLE;
-  sConfigInjected.InjecOversampling.Ratio = ADC_OVERSAMPLING_RATIO_2;
-  sConfigInjected.InjecOversampling.RightBitShift = ADC_RIGHTBITSHIFT_1;
+  sConfigInjected.InjecOversampling.Ratio = ADC_OVERSAMPLING_RATIO_16;
+  sConfigInjected.InjecOversampling.RightBitShift = ADC_RIGHTBITSHIFT_4;
   if (HAL_ADCEx_InjectedConfigChannel(&hadc1, &sConfigInjected) != HAL_OK)
   {
     Error_Handler();
