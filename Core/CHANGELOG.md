@@ -1,61 +1,57 @@
-# Firmware changelog
+# 펌웨어 변경 이력
 
 ## 1.0.7 - 2026-11-30
 
-### Changed
+### 변경 사항
 
-- Increased ADC1 injected current and voltage oversampling from 2x to 16x,
-  with a 4-bit right shift to keep the existing ADC result scale.
-- Added a labeled UART6 line showing the average of 32 current samples for
-  each completed DC monitoring cycle, alongside the existing CSV record.
+- ADC1 injected 전류·전압 채널의 오버샘플링을 2배에서 16배로 늘리고,
+  결과값의 기존 범위를 유지하도록 우측 시프트를 4비트로 설정했습니다.
+- DC 모니터링 주기가 완료될 때마다 전류 샘플 32개의 평균값을 UART6에
+  알아보기 쉬운 한 줄로 출력하도록 했습니다. 기존 CSV 기록도 유지합니다.
 
 ## 1.0.6 - 2026-11-20
 
-### Changed
+### 변경 사항
 
-- Separated physical sensor acquisition from the AI inference and SNAP
-  transmission schedules.
-- Kept ultrasonic acquisition on a 100 ms `HAL_GetTick()` cadence using
-  4,096 ADC samples and FFT processing.
-- Added a 1-second DC monitoring cycle:
-  - 500 voltage samples at 5 kHz using TIM6-triggered ADC1 DMA, covering a
-    100 ms window.
-  - Voltage average, maximum, minimum, peak-to-peak ripple in mV, and
-    mean-removed AC ripple RMS in mV.
-  - Current averaging over 32 injected ADC conversions.
-  - Temperature averaging over 8 ADC2 conversions.
-  - Output-power calculation from average voltage and current.
-- Added one CSV record per completed DC cycle with the following fields:
+- 센서의 실제 측정 주기를 AI 추론 및 SNAP 전송 주기와 분리했습니다.
+- 초음파 측정은 `HAL_GetTick()` 기준 100 ms 주기를 유지하며,
+  ADC 샘플 4,096개와 FFT를 사용합니다.
+- 1초 주기의 DC 모니터링을 추가했습니다.
+  - TIM6 트리거 ADC1 DMA로 5 kHz에서 전압 샘플 500개를 수집합니다.
+    측정 구간은 100 ms입니다.
+  - 전압 평균·최대·최소, 최대·최소 차이인 리플(mV), 평균을 제거한
+    AC 리플 RMS(mV)를 계산합니다.
+  - injected ADC 변환 32개의 전류 평균을 계산합니다.
+  - ADC2 변환 8개의 온도 평균을 계산합니다.
+  - 평균 전압과 평균 전류로 출력 전력을 계산합니다.
+- DC 측정 주기가 완료될 때마다 다음 필드의 CSV 기록을 한 줄 출력합니다.
 
   ```text
   Timestamp(ms),V_avg(V),V_max(V),V_min(V),V_ripple(mV),V_rms(mV),I_avg(A),P_out(W),T_c(C),Frequency(kHz),Amplitude(ADC peak count)
   ```
 
-- SNAP and AI processing now reuse the latest valid DC measurement while
-  retaining their independently configured schedules.
-- Added ADC DMA ownership tracking so ultrasonic and DC voltage captures do
-  not run concurrently.
-- Added CSV logger mode, suppressing standard debug, timing, packet-dump,
-  `printf`, and UART echo output on the logging port.
+- SNAP과 AI 처리는 각각의 설정된 주기를 유지하면서 가장 최근의 유효한
+  DC 측정값을 재사용합니다.
+- 초음파 측정과 DC 전압 측정이 동시에 실행되지 않도록 ADC DMA 사용 상태를
+  추적합니다.
+- CSV 로거 모드를 추가했습니다. 로깅 포트의 일반 디버그·타이밍·패킷 덤프,
+  `printf`, UART 에코 출력을 억제합니다.
 
-### Timing behavior
+### 측정 시점과 주기
 
-- ADC1, TIM6, and DMA are shared by the ultrasonic and DC voltage paths.
-  During the once-per-second 100 ms DC voltage burst, one pending ultrasonic
-  request is coalesced. This produces an ultrasonic gap of approximately
-  200 ms once per second.
-- SNAP requests are retained while the DC burst is active and are serviced
-  after the next ultrasonic frame. They are delayed by approximately
-  100-110 ms rather than dropped.
+- 초음파 측정과 DC 전압 측정은 ADC1, TIM6, DMA를 공유합니다. 1초마다 실행되는
+  100 ms DC 전압 수집 중에는 대기 중인 초음파 측정 요청 하나를 합칩니다.
+  이에 따라 약 200 ms의 초음파 측정 간격이 1초마다 한 번 발생합니다.
+- DC 전압 수집 중 들어온 SNAP 요청은 보관했다가 다음 초음파 측정 후 처리합니다.
+  요청이 사라지지 않으며 약 100~110 ms 지연됩니다.
 
-### Validation
+### 검증
 
-- STM32 firmware compilation and linking completed successfully.
-- HI/RUL and light-event regression tests passed.
-- Board-level validation is still required for the exact 5 kHz trigger
-  interval, the 500-sample DMA completion time, ADC channel restoration, and
-  uninterrupted CSV output.
+- STM32 펌웨어 컴파일과 링크가 성공했습니다.
+- HI/RUL 및 조명 이벤트 회귀 테스트를 통과했습니다.
+- 정확한 5 kHz 트리거 간격, 500개 샘플의 DMA 완료 시간, ADC 채널 복원,
+  끊김 없는 CSV 출력은 실기기에서 추가 검증이 필요합니다.
 
 ## 1.0.5
 
-- Previous application firmware version.
+- 이전 애플리케이션 펌웨어 버전입니다.
